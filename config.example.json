@@ -1,0 +1,20 @@
+{
+  "$schema": "./schema/config.schema.json",
+  "database": "~/.local/share/dev-digest/project-name.db",
+  "sources": [
+    {
+      "id": "project-git",
+      "type": "forgejo",
+      "baseUrl": "https://forgejo.example.org",
+      "tokenEnv": "FORGEJO_TOKEN",
+      "owners": ["your-org"]
+    },
+    {
+      "id": "project-chat",
+      "type": "matrix",
+      "homeserver": "https://matrix.org",
+      "tokenEnv": "MATRIX_TOKEN",
+      "rooms": ["#your-room:example.org"]
+    }
+  ]
+}
