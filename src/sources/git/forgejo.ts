@@ -1,0 +1,217 @@
+import type { ForgejoSource as ForgejoConfig } from "../../config.ts";
+import { DEFAULT_BACKFILL_DAYS } from "../../config.ts";
+import type { SourceStore } from "../../db.ts";
+import { nextLink } from "../../http.ts";
+import type { Comment, Item, SyncStats } from "../../model.ts";
+import { CURSOR_OVERLAP_MS, readToken, type SourceContext } from "../types.ts";
+import type { GitSource } from "./types.ts";
+
+// Forgejo API v1 (also served by Gitea). Only the fields we read are typed.
+interface ApiUser {
+  login: string;
+}
+interface ApiIssue {
+  number: number;
+  title: string;
+  body: string;
+  state: "open" | "closed";
+  user: ApiUser | null;
+  labels: { name: string }[] | null;
+  assignees: ApiUser[] | null;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+  pull_request: { merged: boolean } | null;
+  repository: { full_name: string };
+}
+interface ApiComment {
+  id: number;
+  body: string;
+  user: ApiUser | null;
+  html_url: string;
+  issue_url: string;
+  pull_request_url: string;
+  created_at: string;
+  updated_at: string;
+}
+interface ApiReview {
+  id: number;
+  body: string;
+  state: string;
+  user: ApiUser | null;
+  html_url: string;
+  comments_count: number;
+  submitted_at: string;
+  updated_at: string;
+}
+interface ApiReviewComment {
+  id: number;
+  body: string;
+  path: string;
+  user: ApiUser | null;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+}
+
+const UPDATED_SINCE = "updated_since";
+
+export function createForgejoSource(config: ForgejoConfig, ctx: SourceContext): GitSource {
+  const base = config.baseUrl.replace(/\/+$/, "");
+  const headers: Record<string, string> = config.tokenEnv
+    ? { authorization: `token ${readToken(ctx.env, config.tokenEnv)}` }
+    : {};
+
+  async function getAll<T>(path: string, query: Record<string, string> = {}): Promise<T[]> {
+    const url = new URL(`${base}/api/v1${path}`);
+    for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+    url.searchParams.set("limit", "50");
+    const results: T[] = [];
+    let next: string | undefined = url.href;
+    while (next) {
+      const page: { data: T[]; headers: Headers } = await ctx.http.getJson<T[]>(next, headers);
+      results.push(...page.data);
+      next = nextLink(page.headers);
+    }
+    return results;
+  }
+
+  return {
+    id: config.id,
+    category: "git",
+    async sync(store: SourceStore): Promise<SyncStats> {
+      const startedAt = ctx.now();
+      const cursor = store.getCursor(UPDATED_SINCE);
+      const since = cursor
+        ? new Date(Date.parse(cursor) - CURSOR_OVERLAP_MS)
+        : new Date(
+            startedAt.getTime() - (config.backfillDays ?? DEFAULT_BACKFILL_DAYS) * 86_400_000,
+          );
+      const sinceParam = since.toISOString();
+      const stats = { items: 0, comments: 0 };
+
+      for (const owner of config.owners) {
+        const issues = await getAll<ApiIssue>("/repos/issues/search", {
+          owner,
+          state: "all",
+          since: sinceParam,
+        });
+        const items = issues.map((issue) => toItem(config.id, issue));
+        store.upsertItems(items);
+        stats.items += items.length;
+        ctx.log(`${owner}: ${items.length} updated issues/pulls`);
+
+        for (const repo of new Set(items.map((item) => item.repo))) {
+          const comments = (
+            await getAll<ApiComment>(`/repos/${repo}/issues/comments`, { since: sinceParam })
+          ).flatMap((comment) => toComment(config.id, repo, comment) ?? []);
+          store.upsertComments(comments);
+          stats.comments += comments.length;
+        }
+
+        for (const pull of items.filter((item) => item.kind === "pull")) {
+          const path = `/repos/${pull.repo}/pulls/${pull.number}/reviews`;
+          const reviews = await getAll<ApiReview>(path);
+          const rows: Comment[] = [];
+          for (const review of reviews) {
+            if (review.state === "PENDING") continue;
+            rows.push(toReview(config.id, pull.key, review));
+            if (review.comments_count > 0) {
+              const inline = await getAll<ApiReviewComment>(`${path}/${review.id}/comments`);
+              rows.push(...inline.map((c) => toReviewComment(config.id, pull.key, c)));
+            }
+          }
+          store.upsertComments(rows);
+          stats.comments += rows.length;
+        }
+      }
+
+      store.setCursor(UPDATED_SINCE, startedAt.toISOString());
+      return stats;
+    },
+  };
+}
+
+export function toItem(sourceId: string, issue: ApiIssue): Item {
+  const repo = issue.repository.full_name;
+  const isPull = issue.pull_request != null;
+  return {
+    sourceId,
+    key: `${repo}#${issue.number}`,
+    kind: isPull ? "pull" : "issue",
+    repo,
+    number: issue.number,
+    title: issue.title,
+    body: issue.body || null,
+    state: isPull && issue.pull_request?.merged ? "merged" : issue.state,
+    author: issue.user?.login ?? null,
+    labels: (issue.labels ?? []).map((label) => label.name),
+    assignees: (issue.assignees ?? []).map((user) => user.login),
+    url: issue.html_url,
+    createdAt: issue.created_at,
+    updatedAt: issue.updated_at,
+    closedAt: issue.closed_at,
+    raw: issue,
+  };
+}
+
+/** Returns undefined when the comment's issue cannot be identified. */
+export function toComment(
+  sourceId: string,
+  repo: string,
+  comment: ApiComment,
+): Comment | undefined {
+  const number = /\/(?:issues|pulls)\/(\d+)$/.exec(
+    comment.pull_request_url || comment.issue_url,
+  )?.[1];
+  if (!number) return undefined;
+  return {
+    sourceId,
+    id: `comment:${comment.id}`,
+    itemKey: `${repo}#${number}`,
+    kind: "comment",
+    state: null,
+    path: null,
+    author: comment.user?.login ?? null,
+    body: comment.body || null,
+    url: comment.html_url,
+    createdAt: comment.created_at,
+    updatedAt: comment.updated_at,
+    raw: comment,
+  };
+}
+
+function toReview(sourceId: string, itemKey: string, review: ApiReview): Comment {
+  return {
+    sourceId,
+    id: `review:${review.id}`,
+    itemKey,
+    kind: "review",
+    state: review.state,
+    path: null,
+    author: review.user?.login ?? null,
+    body: review.body || null,
+    url: review.html_url,
+    createdAt: review.submitted_at,
+    updatedAt: review.updated_at,
+    raw: review,
+  };
+}
+
+function toReviewComment(sourceId: string, itemKey: string, comment: ApiReviewComment): Comment {
+  return {
+    sourceId,
+    id: `review_comment:${comment.id}`,
+    itemKey,
+    kind: "review_comment",
+    state: null,
+    path: comment.path,
+    author: comment.user?.login ?? null,
+    body: comment.body || null,
+    url: comment.html_url,
+    createdAt: comment.created_at,
+    updatedAt: comment.updated_at,
+    raw: comment,
+  };
+}
