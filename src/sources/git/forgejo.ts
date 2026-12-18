@@ -3,12 +3,18 @@ import { DEFAULT_BACKFILL_DAYS } from "../../config.ts";
 import type { SourceStore } from "../../db.ts";
 import { nextLink } from "../../http.ts";
 import type { Comment, Item, SyncStats } from "../../model.ts";
+import { truncateBody } from "../body.ts";
 import { CURSOR_OVERLAP_MS, readToken, type SourceContext } from "../types.ts";
 import type { GitSource } from "./types.ts";
 
 // Forgejo API v1 (also served by Gitea). Only the fields we read are typed.
 interface ApiUser {
   login: string;
+}
+interface ApiRepo {
+  full_name: string;
+  has_issues: boolean;
+  has_pull_requests: boolean;
 }
 interface ApiIssue {
   number: number;
@@ -70,22 +76,56 @@ export function splitRepoSelectors(selectors: string[]): { owners: string[]; rep
 
 export function createForgejoSource(config: ForgejoConfig, ctx: SourceContext): GitSource {
   const base = config.baseUrl.replace(/\/+$/, "");
+  const excluded = new Set(config.excludeAuthors?.map((login) => login.toLowerCase()));
+  const included = (row: Item | Comment) => !row.author || !excluded.has(row.author.toLowerCase());
+  function limitBody<T extends { body: string }>(entry: T): T {
+    if (!entry.body || config.maxBodyLength === undefined) return entry;
+    return { ...entry, body: truncateBody(entry.body, config.maxBodyLength) };
+  }
   const headers: Record<string, string> = config.tokenEnv
     ? { authorization: `token ${readToken(ctx.env, config.tokenEnv)}` }
     : {};
 
+  const apiRoot = `${base}/api/v1`;
+
+  /**
+   * Instances behind a proxy may advertise another origin (their ROOT_URL) in Link
+   * headers. Keep the request, and the token, on the configured base URL.
+   */
+  function rebase(link: string, current: URL): URL {
+    const resolved = new URL(link, current);
+    const index = resolved.pathname.indexOf("/api/v1/");
+    if (index < 0) throw new Error("Unexpected Forgejo pagination link");
+    return new URL(
+      `${apiRoot}${resolved.pathname.slice(index + "/api/v1".length)}${resolved.search}`,
+    );
+  }
+
   async function getAll<T>(path: string, query: Record<string, string> = {}): Promise<T[]> {
-    const url = new URL(`${base}/api/v1${path}`);
+    const url = new URL(`${apiRoot}${path}`);
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
     url.searchParams.set("limit", "50");
     const results: T[] = [];
-    let next: string | undefined = url.href;
+    let next: URL | undefined = url;
+    const seen = new Set<string>();
     while (next) {
-      const page: { data: T[]; headers: Headers } = await ctx.http.getJson<T[]>(next, headers);
+      if (next.origin !== url.origin) throw new Error("Cross-origin Forgejo pagination link");
+      if (seen.has(next.href)) throw new Error("Repeated Forgejo pagination link");
+      seen.add(next.href);
+      const page: { data: T[]; headers: Headers } = await ctx.http.getJson<T[]>(next.href, headers);
       results.push(...page.data);
-      next = nextLink(page.headers);
+      const link = nextLink(page.headers);
+      next = link ? rebase(link, next) : undefined;
     }
     return results;
+  }
+
+  function sinceFor(cursor: string | undefined, startedAt: Date): string {
+    return new Date(
+      cursor
+        ? Date.parse(cursor) - CURSOR_OVERLAP_MS
+        : startedAt.getTime() - (config.backfillDays ?? DEFAULT_BACKFILL_DAYS) * 86_400_000,
+    ).toISOString();
   }
 
   return {
@@ -109,49 +149,57 @@ export function createForgejoSource(config: ForgejoConfig, ctx: SourceContext): 
       for (const target of targets) {
         const scope = `updated_since:${target.label}`;
         const startedAt = ctx.now();
-        const cursor = store.getCursor(scope);
-        const since = (
-          cursor
-            ? new Date(Date.parse(cursor) - CURSOR_OVERLAP_MS)
-            : new Date(
-                startedAt.getTime() - (config.backfillDays ?? DEFAULT_BACKFILL_DAYS) * 86_400_000,
-              )
-        ).toISOString();
+        const since = sinceFor(store.getCursor(scope), startedAt);
 
         const issues = await getAll<ApiIssue>(target.path, {
           ...target.query,
           state: "all",
           since,
         });
-        const items = issues.map((issue) => toItem(config.id, issue));
-        store.upsertItems(items);
-        stats.items += items.length;
-        ctx.log(`${target.label}: ${items.length} updated issues/pulls`);
+        const items = issues.map((issue) => toItem(config.id, limitBody(issue)));
+        const kept = items.filter(included);
+        store.upsertItems(kept);
+        stats.items += kept.length;
+        ctx.log(`${target.label}: ${kept.length} updated issues/pulls`);
 
-        for (const repo of new Set(items.map((item) => item.repo))) {
-          const comments = (
-            await getAll<ApiComment>(`/repos/${repo}/issues/comments`, { since })
-          ).flatMap((comment) => toComment(config.id, repo, comment) ?? []);
-          store.upsertComments(comments);
-          stats.comments += comments.length;
-        }
-
+        // A filtered PR or review can still have comments from other authors.
         for (const pull of items.filter((item) => item.kind === "pull")) {
           const path = `/repos/${pull.repo}/pulls/${pull.number}/reviews`;
           const reviews = await getAll<ApiReview>(path);
           const rows: Comment[] = [];
           for (const review of reviews) {
             if (review.state === "PENDING") continue;
-            rows.push(toReview(config.id, pull.key, review));
+            rows.push(toReview(config.id, pull.key, limitBody(review)));
             if (review.comments_count > 0) {
               const inline = await getAll<ApiReviewComment>(`${path}/${review.id}/comments`);
-              rows.push(...inline.map((c) => toReviewComment(config.id, pull.key, c)));
+              rows.push(...inline.map((c) => toReviewComment(config.id, pull.key, limitBody(c))));
             }
           }
-          store.upsertComments(rows);
-          stats.comments += rows.length;
+          const reviewsToSave = rows.filter(included);
+          store.upsertComments(reviewsToSave);
+          stats.comments += reviewsToSave.length;
         }
 
+        store.setCursor(scope, startedAt.toISOString());
+      }
+
+      // Editing a comment need not update its parent issue. Discover even quiet repos.
+      for (const owner of owners) {
+        const listed = await getAll<ApiRepo>(`/users/${encodeURIComponent(owner)}/repos`);
+        for (const repo of listed) {
+          if (repo.has_issues === false && repo.has_pull_requests === false) continue;
+          repos.push(repo.full_name);
+        }
+      }
+      for (const repo of new Set(repos)) {
+        const scope = `comments_since:${repo}`;
+        const startedAt = ctx.now();
+        const since = sinceFor(store.getCursor(scope), startedAt);
+        const comments = (await getAll<ApiComment>(`/repos/${repo}/issues/comments`, { since }))
+          .flatMap((comment) => toComment(config.id, repo, limitBody(comment)) ?? [])
+          .filter(included);
+        store.upsertComments(comments);
+        stats.comments += comments.length;
         store.setCursor(scope, startedAt.toISOString());
       }
       return stats;
@@ -188,14 +236,16 @@ export function toComment(
   repo: string,
   comment: ApiComment,
 ): Comment | undefined {
-  const number = /\/(?:issues|pulls)\/(\d+)$/.exec(
+  const match = /(?:\/([^/]+\/[^/]+))?\/(?:issues|pulls)\/(\d+)$/.exec(
     comment.pull_request_url || comment.issue_url,
-  )?.[1];
-  if (!number) return undefined;
+  );
+  if (!match) return undefined;
+  // An explicit selector may use different casing than the canonical item key.
+  const canonical = match[1]?.toLowerCase() === repo.toLowerCase() ? match[1] : repo;
   return {
     sourceId,
     id: `comment:${comment.id}`,
-    itemKey: `${repo}#${number}`,
+    itemKey: `${canonical}#${match[2]}`,
     kind: "comment",
     state: null,
     path: null,

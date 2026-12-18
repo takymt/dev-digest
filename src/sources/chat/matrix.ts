@@ -3,6 +3,7 @@ import { DEFAULT_BACKFILL_DAYS } from "../../config.ts";
 import type { MessageRef, SourceStore } from "../../db.ts";
 import { HttpError } from "../../http.ts";
 import type { Message, SyncStats } from "../../model.ts";
+import { truncateBody } from "../body.ts";
 import { CURSOR_OVERLAP_MS, readToken, type SourceContext } from "../types.ts";
 import type { ChatSource } from "./types.ts";
 
@@ -14,12 +15,14 @@ export interface MatrixEvent {
   origin_server_ts: number;
   state_key?: string;
   redacts?: string;
+  unsigned?: { redacted_because?: unknown; "m.relations"?: Record<string, unknown> };
   content: {
     body?: unknown;
+    formatted_body?: unknown;
     msgtype?: string;
     displayname?: unknown;
     redacts?: string;
-    "m.new_content"?: { body?: unknown };
+    "m.new_content"?: { body?: unknown; formatted_body?: unknown };
     "m.relates_to"?: {
       rel_type?: string;
       event_id?: string;
@@ -40,6 +43,7 @@ export interface Channel {
 
 export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): ChatSource {
   const base = `${config.homeserver.replace(/\/+$/, "")}/_matrix/client/v3`;
+  const excluded = new Set(config.excludeAuthors);
   const headers = { authorization: `Bearer ${readToken(ctx.env, config.tokenEnv)}` };
   const get = <T>(path: string) => ctx.http.getJson<T>(`${base}${path}`, headers);
 
@@ -64,6 +68,7 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
     const events: MatrixEvent[] = [];
     const members = new Map<string, string>();
     const filter = encodeURIComponent(JSON.stringify({ lazy_load_members: true }));
+    const seen = new Set<string>();
     let from: string | undefined;
     for (;;) {
       const query = `dir=b&limit=100&filter=${filter}${from ? `&from=${encodeURIComponent(from)}` : ""}`;
@@ -83,7 +88,13 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
         }
         events.push(event);
       }
-      if (reachedStop || !data.end || data.chunk.length === 0) break;
+      if (reachedStop || !data.end) break;
+      if (seen.has(data.end)) {
+        // Some servers mark the start of history with an empty page and the same token.
+        if (data.chunk.length === 0) break;
+        throw new Error("Repeated Matrix pagination token");
+      }
+      seen.add(data.end);
       from = data.end;
     }
     events.sort((a, b) => a.origin_server_ts - b.origin_server_ts);
@@ -92,7 +103,7 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
 
   async function isRedacted(target: MessageRef): Promise<boolean> {
     try {
-      const { data } = await get<MatrixEvent & { unsigned?: { redacted_because?: unknown } }>(
+      const { data } = await get<MatrixEvent>(
         `/rooms/${encodeURIComponent(target.channelId)}/event/${encodeURIComponent(target.id)}`,
       );
       return data.unsigned?.redacted_because !== undefined;
@@ -121,7 +132,8 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
         let encrypted = 0;
         for (const event of events) {
           if (event.type === "m.room.encrypted") encrypted++;
-          const message = toMessage(config.id, channel, event, members);
+          if (excluded.has(event.sender)) continue;
+          const message = toMessage(config.id, channel, event, members, config.maxBodyLength);
           if (message) messages.push(message);
         }
         store.upsertMessages(messages);
@@ -129,9 +141,15 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
 
         // Edits and redactions point at earlier events, so apply them after storing.
         for (const event of events) {
+          if (event.unsigned?.redacted_because !== undefined && event.type === "m.room.message") {
+            if (store.deleteMessage({ id: event.event_id, channelId: channel.id }))
+              stats.deletions++;
+            continue;
+          }
           const relation = event.content["m.relates_to"];
           if (
             event.type === "m.room.message" &&
+            !excluded.has(event.sender) &&
             relation?.rel_type === "m.replace" &&
             relation.event_id
           ) {
@@ -139,8 +157,9 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
             const body = event.content["m.new_content"]?.body;
             const edited = store.editMessage(
               { id: relation.event_id, channelId: channel.id, authorId: event.sender },
-              typeof body === "string" ? body : null,
+              typeof body === "string" ? truncateBody(body, config.maxBodyLength) : null,
               new Date(event.origin_server_ts).toISOString(),
+              event.event_id,
             );
             if (edited) stats.edits++;
           } else if (event.type === "m.room.redaction") {
@@ -148,7 +167,7 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
             // server whether the target was actually redacted before dropping it.
             const id = event.redacts ?? event.content.redacts;
             const target = id ? { id, channelId: channel.id } : undefined;
-            if (target && store.hasMessage(target) && (await isRedacted(target))) {
+            if (target && store.hasMessageEvent(target) && (await isRedacted(target))) {
               if (store.deleteMessage(target)) stats.deletions++;
             }
           }
@@ -178,13 +197,35 @@ export function toMessage(
   channel: Channel,
   event: MatrixEvent,
   members: Map<string, string>,
+  maxBodyLength?: number,
 ): Message | undefined {
-  if (event.type !== "m.room.message") return undefined;
+  if (event.type !== "m.room.message" || event.unsigned?.redacted_because !== undefined)
+    return undefined;
   const relation = event.content["m.relates_to"];
   if (relation?.rel_type === "m.replace") return undefined;
 
   const replyTo = relation?.["m.in_reply_to"]?.event_id ?? null;
   const body = typeof event.content.body === "string" ? event.content.body : null;
+  const text = body !== null && replyTo ? stripReplyFallback(body) : body;
+  const raw = { ...event, content: { ...event.content } };
+  // A bundled replacement is a second copy of an edit which may later be redacted.
+  const relations = event.unsigned?.["m.relations"];
+  if (relations?.["m.replace"]) {
+    const kept = { ...relations };
+    delete kept["m.replace"];
+    raw.unsigned = { ...event.unsigned, "m.relations": kept };
+  }
+  if (maxBodyLength !== undefined) {
+    const replacement = raw.content["m.new_content"];
+    if (replacement) raw.content["m.new_content"] = { ...replacement };
+    for (const content of [raw.content, raw.content["m.new_content"]]) {
+      if (!content) continue;
+      for (const key of ["body", "formatted_body"] as const) {
+        const value = content[key];
+        if (typeof value === "string") content[key] = truncateBody(value, maxBodyLength);
+      }
+    }
+  }
   return {
     sourceId,
     id: event.event_id,
@@ -194,10 +235,10 @@ export function toMessage(
     replyTo,
     authorId: event.sender,
     authorName: members.get(event.sender) ?? null,
-    body: body !== null && replyTo ? stripReplyFallback(body) : body,
+    body: text === null ? null : truncateBody(text, maxBodyLength),
     url: `https://matrix.to/#/${encodeURIComponent(channel.id)}/${encodeURIComponent(event.event_id)}`,
     createdAt: new Date(event.origin_server_ts).toISOString(),
-    raw: event,
+    raw,
   };
 }
 

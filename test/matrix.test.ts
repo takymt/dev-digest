@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { Store } from "../src/db.ts";
 import { stripReplyFallback, toMessage, type MatrixEvent } from "../src/sources/chat/matrix.ts";
@@ -47,19 +50,57 @@ describe("toMessage", () => {
 });
 
 describe("message edits", () => {
+  it("scrubs deleted raw content when upgrading a v1 database and preserves live rows", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dev-digest-"));
+    const path = join(dir, "old.db");
+    try {
+      const old = new Store(path);
+      try {
+        old
+          .forSource("chat")
+          .upsertMessages(
+            ["deleted", "visible"].map((body) =>
+              toMessage("chat", channel, event(body, 1000, { body }), new Map())!,
+            ),
+          );
+        old.db.exec(`DROP TABLE message_versions;
+          UPDATE messages SET deleted = 1, body = NULL WHERE id = 'deleted';
+          PRAGMA user_version = 1;`);
+      } finally {
+        old.close();
+      }
+      const upgraded = new Store(path);
+      try {
+        expect(
+          upgraded.db
+            .prepare(`SELECT id, body, json_extract(raw, '$.content.body') AS original
+          FROM messages ORDER BY id`)
+            .all(),
+        ).toEqual([
+          { id: "deleted", body: null, original: null },
+          { id: "visible", body: "visible", original: "visible" },
+        ]);
+      } finally {
+        upgraded.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("survive re-fetching the original event", () => {
     const db = new Store(":memory:");
     const store = db.forSource("chat");
     const original = toMessage("chat", channel, event("$1", 1000, { body: "typo" }), new Map())!;
     store.upsertMessages([original]);
     const target = { id: "$1", channelId: channel.id, authorId: "@a:example.org" };
-    expect(store.editMessage(target, "fixed", new Date(2000).toISOString())).toBe(true);
+    expect(store.editMessage(target, "fixed", new Date(2000).toISOString(), "$edit")).toBe(true);
     store.upsertMessages([original]);
     expect(db.db.prepare("SELECT body FROM messages WHERE id = '$1'").get()).toEqual({
       body: "fixed",
     });
     expect(
-      store.editMessage({ ...target, id: "$unknown" }, "x", new Date(3000).toISOString()),
+      store.editMessage({ ...target, id: "$unknown" }, "x", new Date(3000).toISOString(), "$other"),
     ).toBe(false);
   });
 
@@ -71,8 +112,12 @@ describe("message edits", () => {
     ]);
     const at = new Date(2000).toISOString();
     const target = { id: "$1", channelId: channel.id, authorId: "@a:example.org" };
-    expect(store.editMessage({ ...target, authorId: "@mallory:example.org" }, "x", at)).toBe(false);
-    expect(store.editMessage({ ...target, channelId: "!other:example.org" }, "x", at)).toBe(false);
+    expect(store.editMessage({ ...target, authorId: "@mallory:example.org" }, "x", at, "$e")).toBe(
+      false,
+    );
+    expect(store.editMessage({ ...target, channelId: "!other:example.org" }, "x", at, "$e")).toBe(
+      false,
+    );
     expect(store.deleteMessage({ id: "$1", channelId: "!other:example.org" })).toBe(false);
     expect(db.db.prepare("SELECT body FROM messages WHERE id = '$1'").get()).toEqual({
       body: "original",

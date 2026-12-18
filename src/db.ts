@@ -129,6 +129,22 @@ const MIGRATIONS = [
     INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.rowid, old.body);
   END;
   `,
+  `
+  UPDATE messages SET raw = '{}' WHERE deleted = 1;
+
+  -- Save the original version on first edit, then one row per replacement event.
+  CREATE TABLE message_versions (
+    source_id  TEXT NOT NULL,
+    event_id   TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    body       TEXT,
+    edited_at  TEXT,
+    deleted    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_id, event_id)
+  );
+  CREATE INDEX message_versions_latest
+    ON message_versions (source_id, message_id, deleted, edited_at DESC, event_id DESC);
+  `,
 ];
 
 export interface MessageRef {
@@ -149,9 +165,10 @@ export interface SourceStore {
     target: MessageRef & { authorId: string },
     body: string | null,
     editedAt: string,
+    eventId: string,
   ): boolean;
-  hasMessage(target: MessageRef): boolean;
-  /** Marks a stored message as deleted and drops its text; returns false when unknown. */
+  hasMessageEvent(target: MessageRef): boolean;
+  /** Erase a message and its versions, or retract just one replacement event. */
   deleteMessage(target: MessageRef): boolean;
   getCursor(scope: string): string | undefined;
   setCursor(scope: string, value: string): void;
@@ -245,21 +262,39 @@ export class Store {
         channel_id = excluded.channel_id, channel_name = excluded.channel_name,
         thread_id = excluded.thread_id, reply_to = excluded.reply_to,
         author_id = excluded.author_id, author_name = excluded.author_name,
-        body = CASE WHEN messages.edited_at IS NULL AND messages.deleted = 0
+        body = CASE WHEN messages.edited_at IS NULL
                     THEN excluded.body ELSE messages.body END,
         url = excluded.url, created_at = excluded.created_at, raw = excluded.raw,
-        synced_at = excluded.synced_at`);
-    const editMessage = db.prepare(`
-      UPDATE messages SET body = ?, edited_at = ?, synced_at = ?
-      WHERE source_id = ? AND id = ? AND channel_id = ? AND author_id = ? AND deleted = 0
-        AND (edited_at IS NULL OR edited_at <= ?)`);
+        synced_at = excluded.synced_at WHERE messages.deleted = 0`);
     const editable = db.prepare(`
-      SELECT 1 FROM messages WHERE source_id = ? AND id = ? AND channel_id = ? AND author_id = ?`);
-    const messageExists = db.prepare(
-      "SELECT 1 FROM messages WHERE source_id = ? AND id = ? AND channel_id = ?",
+      SELECT 1 FROM messages WHERE source_id = ? AND id = ? AND channel_id = ?
+        AND author_id = ? AND deleted = 0`);
+    const saveOriginal = db.prepare(`
+      INSERT OR IGNORE INTO message_versions (source_id, event_id, message_id, body, edited_at)
+      SELECT source_id, id, id, body, edited_at FROM messages WHERE source_id = ? AND id = ?`);
+    const saveEdit = db.prepare(`
+      INSERT OR IGNORE INTO message_versions (source_id, event_id, message_id, body, edited_at)
+      VALUES (?, ?, ?, ?, ?)`);
+    const refreshMessage = db.prepare(`
+      UPDATE messages SET (body, edited_at) = (
+        SELECT body, edited_at FROM message_versions
+        WHERE source_id = messages.source_id AND message_id = messages.id AND deleted = 0
+        ORDER BY edited_at DESC, event_id DESC LIMIT 1
+      ), synced_at = ? WHERE source_id = ? AND id = ?`);
+    const findMessage = db.prepare(`
+      SELECT id FROM messages WHERE source_id = ? AND channel_id = ? AND deleted = 0
+        AND id = COALESCE((SELECT message_id FROM message_versions
+          WHERE source_id = ? AND event_id = ? AND deleted = 0), ?)`);
+    function messageForEvent({ id, channelId }: MessageRef) {
+      return findMessage.get(sourceId, channelId, sourceId, id, id)?.id as string | undefined;
+    }
+    const retractEdit = db.prepare(`
+      UPDATE message_versions SET deleted = 1, body = NULL WHERE source_id = ? AND event_id = ?`);
+    const eraseVersions = db.prepare(
+      "DELETE FROM message_versions WHERE source_id = ? AND message_id = ?",
     );
     const deleteMessage = db.prepare(`
-      UPDATE messages SET body = NULL, deleted = 1, synced_at = ?
+      UPDATE messages SET body = NULL, raw = '{}', deleted = 1, synced_at = ?
       WHERE source_id = ? AND id = ? AND channel_id = ?`);
     const getCursor = db.prepare("SELECT value FROM cursors WHERE source_id = ? AND scope = ?");
     const setCursor = db.prepare(`
@@ -334,14 +369,29 @@ export class Store {
             );
           }
         }),
-      editMessage: ({ id, channelId, authorId }, body, editedAt) => {
-        if (!editable.get(sourceId, id, channelId, authorId)) return false;
-        editMessage.run(body, editedAt, now(), sourceId, id, channelId, authorId, editedAt);
-        return true;
-      },
-      hasMessage: ({ id, channelId }) => messageExists.get(sourceId, id, channelId) !== undefined,
-      deleteMessage: ({ id, channelId }) =>
-        deleteMessage.run(now(), sourceId, id, channelId).changes > 0,
+      editMessage: ({ id, channelId, authorId }, body, editedAt, eventId) =>
+        this.transaction(() => {
+          if (!editable.get(sourceId, id, channelId, authorId)) return false;
+          saveOriginal.run(sourceId, id);
+          if (!saveEdit.run(sourceId, eventId, id, body, editedAt).changes) return false;
+          refreshMessage.run(now(), sourceId, id);
+          return true;
+        }),
+      hasMessageEvent: (target) => messageForEvent(target) !== undefined,
+      deleteMessage: (target) =>
+        this.transaction(() => {
+          const messageId = messageForEvent(target);
+          if (!messageId) return false;
+          if (messageId === target.id) {
+            eraseVersions.run(sourceId, messageId);
+            deleteMessage.run(now(), sourceId, messageId, target.channelId);
+          } else {
+            // Keep the event ID so an overlapping sync cannot replay a retracted edit.
+            retractEdit.run(sourceId, target.id);
+            refreshMessage.run(now(), sourceId, messageId);
+          }
+          return true;
+        }),
       getCursor: (scope) =>
         (getCursor.get(sourceId, scope) as { value: string } | undefined)?.value,
       setCursor: (scope, value) => {

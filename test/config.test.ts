@@ -21,6 +21,40 @@ describe("parseConfig", () => {
     expect(() => parseConfig(config, "/tmp")).toThrow(/invalid config/);
   });
 
+  it("allows domainless room IDs and source-specific limits", () => {
+    const source = {
+      id: "chat",
+      type: "matrix",
+      homeserver: "https://example.org",
+      tokenEnv: "TOKEN",
+      rooms: ["!abc-_1", "!room:example.org", "#alias:example.org"],
+      excludeAuthors: ["@bot:example.org"],
+      maxBodyLength: 0,
+    };
+    expect(parseConfig({ database: "x", sources: [source] }, "/tmp").sources).toEqual([source]);
+    expect(() =>
+      parseConfig({ database: "x", sources: [{ ...source, rooms: ["#alias"] }] }, "/tmp"),
+    ).toThrow(/invalid config/);
+  });
+
+  it.each([
+    { maxBodyLength: -1 },
+    { maxBodyLength: 1.5 },
+    { excludeAuthors: [""] },
+    { excludeAuthors: "bot" },
+  ])("rejects invalid source options %j", (options) => {
+    const source = {
+      id: "git",
+      type: "forgejo",
+      baseUrl: "https://example.org",
+      repos: ["org/*"],
+      ...options,
+    };
+    expect(() => parseConfig({ database: "x", sources: [source] }, "/tmp")).toThrow(
+      /invalid config/,
+    );
+  });
+
   it("rejects duplicate source ids", () => {
     const source = { id: "a", type: "forgejo", baseUrl: "https://x", repos: ["o/*"] };
     expect(() => parseConfig({ database: "x.db", sources: [source, source] }, "/tmp")).toThrow(

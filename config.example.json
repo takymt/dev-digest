@@ -7,7 +7,9 @@
       "type": "forgejo",
       "baseUrl": "https://forgejo.example.org",
       "tokenEnv": "FORGEJO_TOKEN",
-      "repos": ["your-org/*", "someone/some-repo"]
+      "repos": ["your-org/*", "someone/some-repo"],
+      "excludeAuthors": ["scottylabs-bot"],
+      "maxBodyLength": 20000
     },
     {
       "id": "project-chat",
