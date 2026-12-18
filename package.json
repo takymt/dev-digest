@@ -1,0 +1,27 @@
+{
+  "name": "dev-digest",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Collect development context from git hosts and chat into a local SQLite database.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "sync": "node --env-file-if-exists=.env src/cli.ts sync",
+    "check": "vp check",
+    "test": "vp test",
+    "gen:types": "json2ts -i schema/config.schema.json -o src/config.gen.ts --no-additionalProperties --bannerComment \"// Generated from schema/config.schema.json by \\`pnpm gen:types\\`. Do not edit.\""
+  },
+  "dependencies": {
+    "ajv": "^8.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "json-schema-to-typescript": "^16.0.0",
+    "typescript": "^7.0.2",
+    "vite-plus": "^1.10.0"
+  },
+  "engines": {
+    "node": ">=26.15.1"
+  },
+  "packageManager": "pnpm@12.9.0"
+}

@@ -1,0 +1,2 @@
+minimumReleaseAge: 1440 # 1 day, in minutes
+engineStrict: true # refuse to install on Node versions outside package.json "engines"
