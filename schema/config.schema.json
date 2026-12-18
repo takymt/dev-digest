@@ -47,7 +47,7 @@
     "ForgejoSource": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "type", "baseUrl", "owners"],
+      "required": ["id", "type", "baseUrl", "repos"],
       "properties": {
         "id": {
           "$ref": "#/definitions/SourceId"
@@ -66,14 +66,15 @@
           "minLength": 1,
           "description": "Environment variable holding a read-only access token. Omit to read public data anonymously."
         },
-        "owners": {
+        "repos": {
           "type": "array",
           "minItems": 1,
+          "uniqueItems": true,
           "items": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[^/\\s*]+/([^/\\s*]+|\\*)$"
           },
-          "description": "Organizations or users whose issues and pull requests are collected."
+          "description": "Repositories whose issues and pull requests are collected: owner/name, or owner/* for every repository of an organization or user."
         },
         "backfillDays": {
           "$ref": "#/definitions/BackfillDays"

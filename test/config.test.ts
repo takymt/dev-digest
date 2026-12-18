@@ -22,9 +22,16 @@ describe("parseConfig", () => {
   });
 
   it("rejects duplicate source ids", () => {
-    const source = { id: "a", type: "forgejo", baseUrl: "https://x", owners: ["o"] };
+    const source = { id: "a", type: "forgejo", baseUrl: "https://x", repos: ["o/*"] };
     expect(() => parseConfig({ database: "x.db", sources: [source, source] }, "/tmp")).toThrow(
       /duplicate source id/,
+    );
+  });
+
+  it.each(["org", "org/", "org/*/x", "*/repo", "org/re*po"])("rejects repo selector %s", (repo) => {
+    const source = { id: "a", type: "forgejo", baseUrl: "https://x", repos: [repo] };
+    expect(() => parseConfig({ database: "x.db", sources: [source] }, "/tmp")).toThrow(
+      /invalid config/,
     );
   });
 });

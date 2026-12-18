@@ -7,7 +7,7 @@
       "type": "forgejo",
       "baseUrl": "https://forgejo.example.org",
       "tokenEnv": "FORGEJO_TOKEN",
-      "owners": ["your-org"]
+      "repos": ["your-org/*", "someone/some-repo"]
     },
     {
       "id": "project-chat",

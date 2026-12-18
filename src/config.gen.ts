@@ -36,11 +36,11 @@ export interface ForgejoSource {
    */
   tokenEnv?: string;
   /**
-   * Organizations or users whose issues and pull requests are collected.
+   * Repositories whose issues and pull requests are collected: owner/name, or owner/* for every repository of an organization or user.
    *
    * @minItems 1
    */
-  owners: [string, ...string[]];
+  repos: [string, ...string[]];
   backfillDays?: BackfillDays;
 }
 export interface MatrixSource {

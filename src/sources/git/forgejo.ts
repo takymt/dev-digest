@@ -55,7 +55,18 @@ interface ApiReviewComment {
   updated_at: string;
 }
 
-const UPDATED_SINCE = "updated_since";
+/**
+ * Splits `owner/*` and `owner/name` selectors. A repository whose owner is already
+ * selected with `owner/*` is dropped. Owner names compare case-insensitively.
+ */
+export function splitRepoSelectors(selectors: string[]): { owners: string[]; repos: string[] } {
+  const owners = selectors.filter((s) => s.endsWith("/*")).map((s) => s.slice(0, -2));
+  const covered = new Set(owners.map((owner) => owner.toLowerCase()));
+  const repos = selectors.filter(
+    (s) => !s.endsWith("/*") && !covered.has(s.split("/")[0]!.toLowerCase()),
+  );
+  return { owners, repos };
+}
 
 export function createForgejoSource(config: ForgejoConfig, ctx: SourceContext): GitSource {
   const base = config.baseUrl.replace(/\/+$/, "");
@@ -81,30 +92,45 @@ export function createForgejoSource(config: ForgejoConfig, ctx: SourceContext): 
     id: config.id,
     category: "git",
     async sync(store: SourceStore): Promise<SyncStats> {
-      const startedAt = ctx.now();
-      const cursor = store.getCursor(UPDATED_SINCE);
-      const since = cursor
-        ? new Date(Date.parse(cursor) - CURSOR_OVERLAP_MS)
-        : new Date(
-            startedAt.getTime() - (config.backfillDays ?? DEFAULT_BACKFILL_DAYS) * 86_400_000,
-          );
-      const sinceParam = since.toISOString();
       const stats = { items: 0, comments: 0 };
+      const { owners, repos } = splitRepoSelectors(config.repos);
+      const targets = [
+        // One search request covers every repository of an owner.
+        ...owners.map((owner) => ({
+          label: `${owner}/*`,
+          path: "/repos/issues/search",
+          query: { owner },
+        })),
+        ...repos.map((repo) => ({ label: repo, path: `/repos/${repo}/issues`, query: {} })),
+      ];
 
-      for (const owner of config.owners) {
-        const issues = await getAll<ApiIssue>("/repos/issues/search", {
-          owner,
+      // Each selector keeps its own cursor, so a repository added to the config later
+      // is backfilled on its own.
+      for (const target of targets) {
+        const scope = `updated_since:${target.label}`;
+        const startedAt = ctx.now();
+        const cursor = store.getCursor(scope);
+        const since = (
+          cursor
+            ? new Date(Date.parse(cursor) - CURSOR_OVERLAP_MS)
+            : new Date(
+                startedAt.getTime() - (config.backfillDays ?? DEFAULT_BACKFILL_DAYS) * 86_400_000,
+              )
+        ).toISOString();
+
+        const issues = await getAll<ApiIssue>(target.path, {
+          ...target.query,
           state: "all",
-          since: sinceParam,
+          since,
         });
         const items = issues.map((issue) => toItem(config.id, issue));
         store.upsertItems(items);
         stats.items += items.length;
-        ctx.log(`${owner}: ${items.length} updated issues/pulls`);
+        ctx.log(`${target.label}: ${items.length} updated issues/pulls`);
 
         for (const repo of new Set(items.map((item) => item.repo))) {
           const comments = (
-            await getAll<ApiComment>(`/repos/${repo}/issues/comments`, { since: sinceParam })
+            await getAll<ApiComment>(`/repos/${repo}/issues/comments`, { since })
           ).flatMap((comment) => toComment(config.id, repo, comment) ?? []);
           store.upsertComments(comments);
           stats.comments += comments.length;
@@ -125,9 +151,9 @@ export function createForgejoSource(config: ForgejoConfig, ctx: SourceContext): 
           store.upsertComments(rows);
           stats.comments += rows.length;
         }
-      }
 
-      store.setCursor(UPDATED_SINCE, startedAt.toISOString());
+        store.setCursor(scope, startedAt.toISOString());
+      }
       return stats;
     },
   };
