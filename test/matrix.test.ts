@@ -52,12 +52,31 @@ describe("message edits", () => {
     const store = db.forSource("chat");
     const original = toMessage("chat", channel, event("$1", 1000, { body: "typo" }), new Map())!;
     store.upsertMessages([original]);
-    expect(store.editMessage("$1", "fixed", new Date(2000).toISOString())).toBe(true);
+    const target = { id: "$1", channelId: channel.id, authorId: "@a:example.org" };
+    expect(store.editMessage(target, "fixed", new Date(2000).toISOString())).toBe(true);
     store.upsertMessages([original]);
     expect(db.db.prepare("SELECT body FROM messages WHERE id = '$1'").get()).toEqual({
       body: "fixed",
     });
-    expect(store.editMessage("$unknown", "x", new Date(3000).toISOString())).toBe(false);
+    expect(
+      store.editMessage({ ...target, id: "$unknown" }, "x", new Date(3000).toISOString()),
+    ).toBe(false);
+  });
+
+  it("ignore edits by other users or from other rooms", () => {
+    const db = new Store(":memory:");
+    const store = db.forSource("chat");
+    store.upsertMessages([
+      toMessage("chat", channel, event("$1", 1000, { body: "original" }), new Map())!,
+    ]);
+    const at = new Date(2000).toISOString();
+    const target = { id: "$1", channelId: channel.id, authorId: "@a:example.org" };
+    expect(store.editMessage({ ...target, authorId: "@mallory:example.org" }, "x", at)).toBe(false);
+    expect(store.editMessage({ ...target, channelId: "!other:example.org" }, "x", at)).toBe(false);
+    expect(store.deleteMessage({ id: "$1", channelId: "!other:example.org" })).toBe(false);
+    expect(db.db.prepare("SELECT body FROM messages WHERE id = '$1'").get()).toEqual({
+      body: "original",
+    });
   });
 });
 

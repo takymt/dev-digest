@@ -1,6 +1,6 @@
 import type { MatrixSource as MatrixConfig } from "../../config.ts";
 import { DEFAULT_BACKFILL_DAYS } from "../../config.ts";
-import type { SourceStore } from "../../db.ts";
+import type { MessageRef, SourceStore } from "../../db.ts";
 import { HttpError } from "../../http.ts";
 import type { Message, SyncStats } from "../../model.ts";
 import { CURSOR_OVERLAP_MS, readToken, type SourceContext } from "../types.ts";
@@ -90,6 +90,18 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
     return { events, members };
   }
 
+  async function isRedacted(target: MessageRef): Promise<boolean> {
+    try {
+      const { data } = await get<MatrixEvent & { unsigned?: { redacted_because?: unknown } }>(
+        `/rooms/${encodeURIComponent(target.channelId)}/event/${encodeURIComponent(target.id)}`,
+      );
+      return data.unsigned?.redacted_because !== undefined;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return false;
+      throw error;
+    }
+  }
+
   return {
     id: config.id,
     category: "chat",
@@ -123,16 +135,22 @@ export function createMatrixSource(config: MatrixConfig, ctx: SourceContext): Ch
             relation?.rel_type === "m.replace" &&
             relation.event_id
           ) {
+            // Anyone in a room can send an edit event; only the original author's count.
             const body = event.content["m.new_content"]?.body;
             const edited = store.editMessage(
-              relation.event_id,
+              { id: relation.event_id, channelId: channel.id, authorId: event.sender },
               typeof body === "string" ? body : null,
               new Date(event.origin_server_ts).toISOString(),
             );
             if (edited) stats.edits++;
           } else if (event.type === "m.room.redaction") {
-            const target = event.redacts ?? event.content.redacts;
-            if (target && store.deleteMessage(target)) stats.deletions++;
+            // Unauthorized redaction events can still appear in the timeline, so ask the
+            // server whether the target was actually redacted before dropping it.
+            const id = event.redacts ?? event.content.redacts;
+            const target = id ? { id, channelId: channel.id } : undefined;
+            if (target && store.hasMessage(target) && (await isRedacted(target))) {
+              if (store.deleteMessage(target)) stats.deletions++;
+            }
           }
         }
 

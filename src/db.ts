@@ -131,15 +131,28 @@ const MIGRATIONS = [
   `,
 ];
 
+export interface MessageRef {
+  id: string;
+  channelId: string;
+}
+
 /** Write access scoped to one source, handed to adapters. */
 export interface SourceStore {
   upsertItems(items: Item[]): void;
   upsertComments(comments: Comment[]): void;
   upsertMessages(messages: Message[]): void;
-  /** Applies an edit to a stored message; returns false when the message is unknown. */
-  editMessage(id: string, body: string | null, editedAt: string): boolean;
+  /**
+   * Applies an edit to a stored message. Only edits by the message's own author in the
+   * same channel apply; returns false otherwise or when the message is unknown.
+   */
+  editMessage(
+    target: MessageRef & { authorId: string },
+    body: string | null,
+    editedAt: string,
+  ): boolean;
+  hasMessage(target: MessageRef): boolean;
   /** Marks a stored message as deleted and drops its text; returns false when unknown. */
-  deleteMessage(id: string): boolean;
+  deleteMessage(target: MessageRef): boolean;
   getCursor(scope: string): string | undefined;
   setCursor(scope: string, value: string): void;
 }
@@ -238,10 +251,16 @@ export class Store {
         synced_at = excluded.synced_at`);
     const editMessage = db.prepare(`
       UPDATE messages SET body = ?, edited_at = ?, synced_at = ?
-      WHERE source_id = ? AND id = ? AND deleted = 0 AND (edited_at IS NULL OR edited_at <= ?)`);
-    const messageExists = db.prepare("SELECT 1 FROM messages WHERE source_id = ? AND id = ?");
+      WHERE source_id = ? AND id = ? AND channel_id = ? AND author_id = ? AND deleted = 0
+        AND (edited_at IS NULL OR edited_at <= ?)`);
+    const editable = db.prepare(`
+      SELECT 1 FROM messages WHERE source_id = ? AND id = ? AND channel_id = ? AND author_id = ?`);
+    const messageExists = db.prepare(
+      "SELECT 1 FROM messages WHERE source_id = ? AND id = ? AND channel_id = ?",
+    );
     const deleteMessage = db.prepare(`
-      UPDATE messages SET body = NULL, deleted = 1, synced_at = ? WHERE source_id = ? AND id = ?`);
+      UPDATE messages SET body = NULL, deleted = 1, synced_at = ?
+      WHERE source_id = ? AND id = ? AND channel_id = ?`);
     const getCursor = db.prepare("SELECT value FROM cursors WHERE source_id = ? AND scope = ?");
     const setCursor = db.prepare(`
       INSERT INTO cursors (source_id, scope, value, updated_at) VALUES (?, ?, ?, ?)
@@ -315,12 +334,14 @@ export class Store {
             );
           }
         }),
-      editMessage: (id, body, editedAt) => {
-        if (!messageExists.get(sourceId, id)) return false;
-        editMessage.run(body, editedAt, now(), sourceId, id, editedAt);
+      editMessage: ({ id, channelId, authorId }, body, editedAt) => {
+        if (!editable.get(sourceId, id, channelId, authorId)) return false;
+        editMessage.run(body, editedAt, now(), sourceId, id, channelId, authorId, editedAt);
         return true;
       },
-      deleteMessage: (id) => deleteMessage.run(now(), sourceId, id).changes > 0,
+      hasMessage: ({ id, channelId }) => messageExists.get(sourceId, id, channelId) !== undefined,
+      deleteMessage: ({ id, channelId }) =>
+        deleteMessage.run(now(), sourceId, id, channelId).changes > 0,
       getCursor: (scope) =>
         (getCursor.get(sourceId, scope) as { value: string } | undefined)?.value,
       setCursor: (scope, value) => {
